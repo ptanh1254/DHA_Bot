@@ -936,8 +936,32 @@ function createMessageHandler({
                 return;
             }
             const userId = String(message.data?.uidFrom || "unknown");
-            const rawText =
-                typeof message.data?.content === "string" ? message.data.content : "";
+            let rawText = "";
+            if (typeof message.data?.content === "string") {
+                const trimmedContent = message.data.content.trim();
+                if (trimmedContent.startsWith("{") && trimmedContent.endsWith("}")) {
+                    try {
+                        const parsed = JSON.parse(trimmedContent);
+                        if (typeof parsed?.description === "string" && parsed.description.trim()) {
+                            rawText = parsed.description.trim();
+                        } else if (typeof parsed?.title === "string" && parsed.title.trim()) {
+                            rawText = parsed.title.trim();
+                        } else {
+                            rawText = trimmedContent;
+                        }
+                    } catch (_) {
+                        rawText = trimmedContent;
+                    }
+                } else {
+                    rawText = message.data.content;
+                }
+            } else if (typeof message.data?.content === "object" && message.data?.content !== null) {
+                if (typeof message.data.content.description === "string") {
+                    rawText = message.data.content.description;
+                } else if (typeof message.data.content.title === "string") {
+                    rawText = message.data.content.title;
+                }
+            }
             const text = stripLeadingMention(rawText, message.data?.mentions).trim();
             let normalized = text.toLowerCase();
             
@@ -1895,21 +1919,20 @@ function createMessageHandler({
             }
 
             if (isAsk) {
-                if (!askArgs) {
-                    await handleAsk(api, message, threadId, askArgs);
-                    return;
+                const normalizedUserId = normalizeId(userId);
+                const isWife = normalizedUserId === "2721266574503736929";
+                const isOwner = normalizedUserId === "7678683608712964658";
+                let isKeyBox = false;
+
+                if (!isWife && !isOwner) {
+                    isKeyBox = await isAskUnlimitedUser(threadId, userId, isSuperAdminUser);
                 }
 
-                const askQuota = await consumeAskQuota(threadId, userId, isSuperAdminUser);
-                if (!askQuota.allowed) {
+                if (!isWife && !isOwner && !isKeyBox) {
                     const messageType = Number(message?.type) || 1;
                     await api.sendMessage(
                         {
-                            msg: [
-                                `Bạn đã dùng hết ${askQuota.limit} lượt ${askCommand} hôm nay.`,
-                                `Member: tối đa ${askQuota.limit} lượt/ngày (reset lúc 0h theo giờ Việt Nam).`,
-                                "Admin/BQT dùng thoải mái không giới hạn.",
-                            ].join("\n"),
+                            msg: "Chỉ có chủ bot, vợ chủ bot và key box mới được dùng",
                         },
                         threadId,
                         messageType
@@ -1917,23 +1940,11 @@ function createMessageHandler({
                     return;
                 }
 
-                await handleAsk(api, message, threadId, askArgs);
+                let userRole = "keybox";
+                if (isWife) userRole = "wife";
+                else if (isOwner) userRole = "owner";
 
-                if (
-                    !askQuota.isUnlimited &&
-                    Number.isFinite(askQuota.remaining) &&
-                    askQuota.remaining >= 0 &&
-                    askQuota.remaining <= 2
-                ) {
-                    const messageType = Number(message?.type) || 1;
-                    await api.sendMessage(
-                        {
-                            msg: `Bạn còn ${askQuota.remaining}/${askQuota.limit} lượt ${askCommand} trong hôm nay.`,
-                        },
-                        threadId,
-                        messageType
-                    );
-                }
+                await handleAsk(api, message, threadId, askArgs, prefix, userRole);
                 return;
             }
         } catch (listenerError) {
