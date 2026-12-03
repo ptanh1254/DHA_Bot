@@ -53,8 +53,8 @@ services:
       - ALL
     # Thư mục tmp chạy trên RAM tmpfs -> render GIF/PNG cực nhanh, không mòn SSD, tự sạch khi restart
     tmpfs:
-      - /app/tmp:rw,nosuid,size=256m
-      - /tmp:rw,noexec,nosuid,size=128m
+      - /app/tmp:rw,nosuid,size=256m,uid=1001,gid=1001,mode=0755
+      - /tmp:rw,noexec,nosuid,size=128m,mode=1777
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3005/api/health | grep -q healthy"]
       interval: 30s
