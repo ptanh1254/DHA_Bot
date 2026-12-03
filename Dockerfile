@@ -1,25 +1,37 @@
-# Sử dụng image Node.js chính thức
-FROM node:18-bullseye
+# syntax=docker/dockerfile:1
 
-# Cài đặt font tiếng Việt (fonts-noto-cjk) và các thư viện cần thiết
-RUN apt-get update && apt-get install -y \
-    fonts-noto-cjk \
-    fontconfig \
-    bzip2 \
-    && apt-get clean
+FROM node:22-bookworm-slim
 
-# Cập nhật cache font cho hệ thống
-RUN fc-cache -f -v
-
-# Thiết lập thư mục làm việc
 WORKDIR /app
 
-# Cài đặt thư viện
-COPY package*.json ./
-RUN npm install
+# Install Vietnamese/CJK & Emoji fonts for @napi-rs/canvas + runtime tools
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    fontconfig \
+    fonts-noto-cjk \
+    fonts-noto-color-emoji \
+    tini \
+  && fc-cache -f \
+  && rm -rf /var/lib/apt/lists/*
 
-# Copy toàn bộ code vào
-COPY . .
+# Non-root user matching host UID/GID 1001
+RUN groupadd --gid 1001 botuser \
+  && useradd --uid 1001 --gid 1001 --no-create-home --shell /usr/sbin/nologin botuser
 
-# Chạy bot
-CMD ["npm", "start"]
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+
+COPY --chown=1001:1001 . .
+
+RUN mkdir -p /app/tmp && chown -R 1001:1001 /app/tmp /app/node_modules
+
+USER 1001:1001
+
+ENV NODE_ENV=production
+ENV PORT=3005
+
+EXPOSE 3005
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "--max-old-space-size=768", "index.js"]

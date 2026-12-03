@@ -222,16 +222,14 @@ async function updateUserMessageCounters(User, threadId, userId, senderName) {
     const { weekKey, weekStartDayKey, weekEndDayKey } = getVNWeekInfo(now);
 
     let current = await User.findOne({ groupId: threadId, userId }).lean();
-    
-    // AUTO-MIGRATION LOGIC: Tìm dữ liệu cũ dựa vào Tên hiển thị (để gộp nếu chưa gộp)
-    if (senderName) {
-        // Tìm tất cả các record cũ có cùng Tên hiển thị (ưu tiên record có dữ liệu gần nhất)
-        const oldRecords = await User.find({ displayName: senderName }).sort({ lastMessageAt: -1 }).lean();
+
+    // AUTO-MIGRATION LOGIC: Chỉ tìm dữ liệu cũ theo Tên hiển thị khi user chưa có record (tránh full-scan mỗi tin nhắn)
+    if (!current && senderName) {
+        const oldRecords = await User.find({ displayName: senderName }).sort({ lastMessageAt: -1 }).limit(5).lean();
         const oldRecord = oldRecords.find(r => r.userId !== userId && (r.msgCount > 0 || r.totalMsgCount > 0));
         
         if (oldRecord) {
             console.log(`[Auto-Migration] Đã tìm thấy dữ liệu cũ của ${senderName} (Cũ: ${oldRecord.userId}, Mới: ${userId}). Đang gộp...`);
-            // Gộp dữ liệu
             current = {
                 ...current,
                 groupId: threadId,
@@ -250,23 +248,22 @@ async function updateUserMessageCounters(User, threadId, userId, senderName) {
                 addedByName: oldRecord.addedByName || current?.addedByName || ""
             };
             await User.updateOne({ groupId: threadId, userId }, { $set: current }, { upsert: true });
-            
-            // Xoá record cũ để tránh trùng lặp gộp nhiều lần
             await User.deleteOne({ _id: oldRecord._id });
             
-            // Migrate các collection phụ
             const { KickHistory } = require("../db/kickHistoryModel");
             const { MutedMember } = require("../db/mutedMemberModel");
             const { BannedWordStrike } = require("../db/bannedWordStrikeModel");
             const { CommandViolation } = require("../db/commandViolationModel");
             
             try {
-                await KickHistory.updateMany({ userId: oldRecord.userId }, { $set: { userId: userId, groupId: threadId } });
-                await KickHistory.updateMany({ kickedBy: oldRecord.userId }, { $set: { kickedBy: userId } });
-                await MutedMember.updateMany({ userId: oldRecord.userId }, { $set: { userId: userId, groupId: threadId } });
-                await MutedMember.updateMany({ mutedBy: oldRecord.userId }, { $set: { mutedBy: userId } });
-                await BannedWordStrike.updateMany({ userId: oldRecord.userId }, { $set: { userId: userId, groupId: threadId } });
-                await CommandViolation.updateMany({ userId: oldRecord.userId }, { $set: { userId: userId, groupId: threadId } });
+                await Promise.all([
+                    KickHistory.updateMany({ userId: oldRecord.userId }, { $set: { userId: userId, groupId: threadId } }),
+                    KickHistory.updateMany({ kickedBy: oldRecord.userId }, { $set: { kickedBy: userId } }),
+                    MutedMember.updateMany({ userId: oldRecord.userId }, { $set: { userId: userId, groupId: threadId } }),
+                    MutedMember.updateMany({ mutedBy: oldRecord.userId }, { $set: { mutedBy: userId } }),
+                    BannedWordStrike.updateMany({ userId: oldRecord.userId }, { $set: { userId: userId, groupId: threadId } }),
+                    CommandViolation.updateMany({ userId: oldRecord.userId }, { $set: { userId: userId, groupId: threadId } }),
+                ]);
             } catch(e) {
                 console.error("[Auto-Migration] Lỗi gộp collection phụ:", e);
             }
@@ -301,60 +298,65 @@ async function updateUserMessageCounters(User, threadId, userId, senderName) {
         updateDoc.$set.displayName = senderName;
     }
 
-    await User.findOneAndUpdate({ groupId: threadId, userId }, updateDoc, {
-        upsert: true,
-    });
-
     const normalizedUserId = normalizeId(userId) || String(userId || "").trim();
-    if (!normalizedUserId) return;
+    const updatePromises = [
+        User.findOneAndUpdate({ groupId: threadId, userId }, updateDoc, {
+            upsert: true,
+        }),
+    ];
 
-    try {
-        await UserDailyMessage.findOneAndUpdate(
-            { groupId: threadId, userId: normalizedUserId, dayKey },
-            {
-                $inc: { msgCount: 1 },
-                $set: { lastMessageAt: now },
-                $setOnInsert: {
-                    groupId: threadId,
-                    userId: normalizedUserId,
-                    dayKey,
+    if (normalizedUserId) {
+        updatePromises.push(
+            UserDailyMessage.findOneAndUpdate(
+                { groupId: threadId, userId: normalizedUserId, dayKey },
+                {
+                    $inc: { msgCount: 1 },
+                    $set: { lastMessageAt: now },
+                    $setOnInsert: {
+                        groupId: threadId,
+                        userId: normalizedUserId,
+                        dayKey,
+                    },
                 },
-            },
-            {
-                upsert: true,
-                returnDocument: "after",
-                setDefaultsOnInsert: true,
-            }
-        ).lean();
-    } catch (error) {
-        console.error("[daily-stats] Loi cap nhat thong ke theo ngay:", error?.message || error);
+                {
+                    upsert: true,
+                    returnDocument: "after",
+                    setDefaultsOnInsert: true,
+                }
+            )
+                .lean()
+                .catch((error) => {
+                    console.error("[daily-stats] Loi cap nhat thong ke theo ngay:", error?.message || error);
+                }),
+            UserWeeklyMessage.findOneAndUpdate(
+                { groupId: threadId, userId: normalizedUserId, weekKey },
+                {
+                    $inc: { msgCount: 1 },
+                    $set: {
+                        lastMessageAt: now,
+                        weekStartDayKey,
+                        weekEndDayKey,
+                    },
+                    $setOnInsert: {
+                        groupId: threadId,
+                        userId: normalizedUserId,
+                        weekKey,
+                    },
+                },
+                {
+                    upsert: true,
+                    returnDocument: "after",
+                    setDefaultsOnInsert: true,
+                }
+            )
+                .lean()
+                .catch((error) => {
+                    console.error("[weekly-stats] Loi cap nhat thong ke theo tuan:", error?.message || error);
+                })
+        );
     }
 
-    try {
-        await UserWeeklyMessage.findOneAndUpdate(
-            { groupId: threadId, userId: normalizedUserId, weekKey },
-            {
-                $inc: { msgCount: 1 },
-                $set: {
-                    lastMessageAt: now,
-                    weekStartDayKey,
-                    weekEndDayKey,
-                },
-                $setOnInsert: {
-                    groupId: threadId,
-                    userId: normalizedUserId,
-                    weekKey,
-                },
-            },
-            {
-                upsert: true,
-                returnDocument: "after",
-                setDefaultsOnInsert: true,
-            }
-        ).lean();
-    } catch (error) {
-        console.error("[weekly-stats] Loi cap nhat thong ke theo tuan:", error?.message || error);
-    }
+    await Promise.all(updatePromises);
 }
 
 function normalizeId(rawId) {
@@ -965,16 +967,46 @@ function createMessageHandler({
             const text = stripLeadingMention(rawText, message.data?.mentions).trim();
             let normalized = text.toLowerCase();
             
-            let groupSetting = null;
-            if (GroupSetting && threadId) {
-                groupSetting = await GroupSetting.findOne({ groupId: threadId }).lean();
+            const SETTING_CACHE_TTL_MS = 15 * 1000;
+            const nowSettingMs = Date.now();
+            if (!createMessageHandler._settingCache) {
+                createMessageHandler._settingCache = {
+                    groups: new Map(),
+                    bot: { value: null, expiresAt: 0 },
+                };
             }
-            let botSetting = null;
-            try {
+            const sCache = createMessageHandler._settingCache;
+
+            const cachedGroup = threadId ? sCache.groups.get(threadId) : null;
+            const needGroupFetch = Boolean(GroupSetting && threadId && (!cachedGroup || cachedGroup.expiresAt <= nowSettingMs));
+            const needBotFetch = sCache.bot.expiresAt <= nowSettingMs;
+
+            let groupSetting = cachedGroup ? cachedGroup.value : null;
+            let botSetting = sCache.bot.value;
+
+            if (needGroupFetch || needBotFetch) {
                 const { BotSetting } = require("../db/botSettingModel");
-                botSetting = await BotSetting.findOne({ settingId: "global" }).lean();
-            } catch (e) {
-                console.error("Lỗi lấy botSetting:", e);
+                const [fetchedGroup, fetchedBot] = await Promise.all([
+                    needGroupFetch
+                        ? GroupSetting.findOne({ groupId: threadId }).lean().catch(() => null)
+                        : Promise.resolve(groupSetting),
+                    needBotFetch
+                        ? BotSetting.findOne({ settingId: "global" }).lean().catch((e) => {
+                              console.error("Lỗi lấy botSetting:", e);
+                              return botSetting;
+                          })
+                        : Promise.resolve(botSetting),
+                ]);
+
+                if (needGroupFetch) {
+                    groupSetting = fetchedGroup;
+                    if (sCache.groups.size > 200) sCache.groups.clear();
+                    sCache.groups.set(threadId, { value: groupSetting, expiresAt: nowSettingMs + SETTING_CACHE_TTL_MS });
+                }
+                if (needBotFetch) {
+                    botSetting = fetchedBot;
+                    sCache.bot = { value: botSetting, expiresAt: nowSettingMs + SETTING_CACHE_TTL_MS };
+                }
             }
 
             
@@ -1320,9 +1352,7 @@ function createMessageHandler({
             if (!isBotSelf && !isSuperAdminUser && MutedMember && hasText) {
                 const matchedWord = findMatchedBannedWord(text);
                 if (matchedWord) {
-                    const setting = GroupSetting
-                        ? await GroupSetting.findOne({ groupId: threadId }).lean()
-                        : null;
+                    const setting = groupSetting;
                     const isAutoMuteEnabled = setting?.bannedWordMuteEnabled !== false;
                     if (isAutoMuteEnabled) {
                         const strikeRecord = await BannedWordStrike.findOneAndUpdate(

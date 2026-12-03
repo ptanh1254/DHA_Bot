@@ -19,6 +19,11 @@ const userSchema = new mongoose.Schema({
     lastMessageAt: { type: Date, default: null },
 });
 
+userSchema.index({ groupId: 1, userId: 1 });
+userSchema.index({ displayName: 1, lastMessageAt: -1 });
+userSchema.index({ groupId: 1, totalMsgCount: -1 });
+userSchema.index({ groupId: 1, monthlyMsgCount: -1 });
+
 const User = mongoose.models.User || mongoose.model("User", userSchema);
 
 module.exports = {

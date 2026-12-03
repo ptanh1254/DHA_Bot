@@ -137,8 +137,8 @@ function patchApiSendMessage(api) {
 
 const zalo = new Zalo({
     selfListen: true,
-    checkUpdate: true,
-    logging: true,
+    checkUpdate: false,
+    logging: false,
     imageMetadataGetter,
 });
 
@@ -146,7 +146,12 @@ async function startBot() {
     try {
         console.log("🤖 [BOT] Khởi động bot...");
         console.log("Đang kết nối MongoDB...");
-        await mongoose.connect(process.env.MONGO_URI);
+        await mongoose.connect(process.env.MONGO_URI, {
+            maxPoolSize: 15,
+            minPoolSize: 2,
+            serverSelectionTimeoutMS: 10000,
+            socketTimeoutMS: 45000,
+        });
         
         console.log("Đang khởi tạo Web Server và Database cache...");
         console.log("Đang khởi tạo Database cache...");
@@ -459,33 +464,37 @@ async function startBot() {
         });
         
         const groupNameCache = {};
-        api.listener.on("message", async (message) => {
-            // Broadcast real-time message to web UI
-            try {
-                let threadId = String(message?.threadId || message?.data?.idTo || message?.data?.threadId || message?.data?.uidFrom || "").trim();
-                let userId = String(message?.data?.uidFrom || "unknown");
-                let text = typeof message?.data?.content === "string" ? message.data.content : "";
-                let dName = String(message?.data?.dName || "Người dùng").trim();
-                let avatar = message?.data?.avatar || message?.data?.senderAvatar || "";
-                
-                if (text && threadId) {
-                    if (!groupNameCache[threadId] && threadId.length > 5) {
-                        try {
-                            const gInfo = await api.getGroupInfo(threadId);
-                            const gridInfoMap = gInfo?.gridInfoMap || {};
-                            const groupInfo = gridInfoMap[threadId] || Object.values(gridInfoMap)[0];
-                            groupNameCache[threadId] = groupInfo?.name || "Nhóm " + threadId;
-                        } catch(e) {
-                            groupNameCache[threadId] = "Nhóm " + threadId;
+        api.listener.on("message", (message) => {
+            // Run bot command/message processing immediately without blocking on Web UI group-name lookup
+            Promise.resolve(messageHandler(message)).catch((err) => {
+                console.error("[messageHandler] Unhandled error:", err?.message || err);
+            });
+
+            // Broadcast real-time message to local Web UI asynchronously
+            (async () => {
+                try {
+                    const threadId = String(message?.threadId || message?.data?.idTo || message?.data?.threadId || message?.data?.uidFrom || "").trim();
+                    const userId = String(message?.data?.uidFrom || "unknown");
+                    const text = typeof message?.data?.content === "string" ? message.data.content : "";
+                    const dName = String(message?.data?.dName || "Người dùng").trim();
+                    const avatar = message?.data?.avatar || message?.data?.senderAvatar || "";
+
+                    if (text && threadId) {
+                        if (!groupNameCache[threadId] && threadId.length > 5) {
+                            try {
+                                const gInfo = await api.getGroupInfo(threadId);
+                                const gridInfoMap = gInfo?.gridInfoMap || {};
+                                const groupInfo = gridInfoMap[threadId] || Object.values(gridInfoMap)[0];
+                                groupNameCache[threadId] = groupInfo?.name || "Nhóm " + threadId;
+                            } catch (_) {
+                                groupNameCache[threadId] = "Nhóm " + threadId;
+                            }
                         }
+                        const groupName = groupNameCache[threadId] || threadId;
+                        broadcastChatMessage({ threadId, userId, text, dName, groupName, avatar, timestamp: Date.now() });
                     }
-                    const groupName = groupNameCache[threadId] || threadId;
-                    
-                    broadcastChatMessage({ threadId, userId, text, dName, groupName, avatar, timestamp: Date.now() });
-                }
-            } catch(e) {}
-            
-            messageHandler(message);
+                } catch (_) {}
+            })();
         });
         
         startWebServer(process.env.PORT || 3005, api, groupNameCache);
@@ -558,8 +567,41 @@ async function startBot() {
             }
         });
 
-        api.listener.start();
-        console.log("Đã bật listener");
+        let isRestartingOnClose = false;
+        api.listener.on("connected", () => {
+            console.log(`[Listener] Đã kết nối WebSocket Zalo (${new Date().toISOString()})`);
+        });
+
+        api.listener.on("disconnected", (code, reason) => {
+            console.warn(
+                `[Listener] Mất kết nối WebSocket Zalo (code=${code}, reason=${reason || "none"}) lúc ${new Date().toISOString()}`
+            );
+        });
+
+        api.listener.on("error", (err) => {
+            console.error("[Listener] Lỗi WebSocket Zalo:", err?.message || err);
+        });
+
+        api.listener.on("closed", (code, reason) => {
+            console.error(
+                `[Listener] Kết nối WebSocket Zalo đã đóng hẳn (code=${code}, reason=${reason || "none"}) lúc ${new Date().toISOString()}`
+            );
+            if (isRestartingOnClose) return;
+            isRestartingOnClose = true;
+
+            // Code 3000 = DuplicateConnection (đăng nhập trùng phiên), chờ lâu hơn để tránh vòng lặp restart liên tục
+            const delayMs = Number(code) === 3000 ? 15000 : 5000;
+            console.log(`[Listener] Sẽ thoát để PM2 tự khởi động lại bot sau ${delayMs / 1000}s...`);
+            setTimeout(async () => {
+                try {
+                    await mongoose.disconnect();
+                } catch (_) {}
+                process.exit(1);
+            }, delayMs);
+        });
+
+        api.listener.start({ retryOnClose: true });
+        console.log("Đã bật listener (retryOnClose: true)");
     } catch (error) {
         console.error("Khởi động bot thất bại:", error);
         try {

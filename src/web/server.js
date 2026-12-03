@@ -13,6 +13,7 @@ const { UserDailyMessage } = require("../db/userDailyMessageModel");
 const { UserWeeklyMessage } = require("../db/userWeeklyMessageModel");
 const { KickHistory } = require("../db/kickHistoryModel");
 const { ReminderSetting } = require("../db/reminderSettingModel");
+const { invalidateReminderCache } = require("../runtime/weekendRaceReminder");
 const { getVNDateParts, getVNWeekInfo } = require("../utils/vnTime");
 
 let io; // Global socket.io instance
@@ -32,8 +33,15 @@ function startWebServer(port = 3005, api = null, groupNameCache = {}) {
     });
 
     app.use(cors());
-    app.use(bodyParser.json());
+    app.use(bodyParser.json({ limit: "2mb" }));
     app.use(express.static(path.join(__dirname, "public")));
+
+    // Healthcheck endpoint for Docker
+    app.get("/api/health", (req, res) => {
+        const mongoose = require("mongoose");
+        const dbReady = mongoose.connection.readyState === 1;
+        res.status(dbReady ? 200 : 503).json({ status: dbReady ? "healthy" : "unhealthy" });
+    });
 
     // Lấy danh sách alias
     app.get("/api/aliases", async (req, res) => {
@@ -96,31 +104,24 @@ function startWebServer(port = 3005, api = null, groupNameCache = {}) {
             const { dayKey, monthKey } = getVNDateParts(now);
             const { weekKey } = getVNWeekInfo(now);
 
-            // Fetch Total
-            const totalStats = await User.aggregate([
-                { $match: matchStage },
-                { $group: { _id: null, totalAllTime: { $sum: "$totalMsgCount" } } }
-            ]);
-
-            // Fetch Daily
-            const dailyMatch = { ...matchStage, dayKey };
-            const dailyStats = await UserDailyMessage.aggregate([
-                { $match: dailyMatch },
-                { $group: { _id: null, totalDaily: { $sum: "$msgCount" } } }
-            ]);
-
-            // Fetch Weekly
-            const weeklyMatch = { ...matchStage, weekKey };
-            const weeklyStats = await UserWeeklyMessage.aggregate([
-                { $match: weeklyMatch },
-                { $group: { _id: null, totalWeekly: { $sum: "$msgCount" } } }
-            ]);
-            
-            // Fetch Monthly
-            const monthlyMatch = { ...matchStage, monthKey };
-            const monthlyStats = await User.aggregate([
-                { $match: monthlyMatch },
-                { $group: { _id: null, totalMonthly: { $sum: "$monthlyMsgCount" } } }
+            // Run all 4 aggregations in parallel for instant dashboard load
+            const [totalStats, dailyStats, weeklyStats, monthlyStats] = await Promise.all([
+                User.aggregate([
+                    { $match: matchStage },
+                    { $group: { _id: null, totalAllTime: { $sum: "$totalMsgCount" } } }
+                ]),
+                UserDailyMessage.aggregate([
+                    { $match: { ...matchStage, dayKey } },
+                    { $group: { _id: null, totalDaily: { $sum: "$msgCount" } } }
+                ]),
+                UserWeeklyMessage.aggregate([
+                    { $match: { ...matchStage, weekKey } },
+                    { $group: { _id: null, totalWeekly: { $sum: "$msgCount" } } }
+                ]),
+                User.aggregate([
+                    { $match: { ...matchStage, monthKey } },
+                    { $group: { _id: null, totalMonthly: { $sum: "$monthlyMsgCount" } } }
+                ]),
             ]);
 
             res.json({
@@ -236,28 +237,38 @@ function startWebServer(port = 3005, api = null, groupNameCache = {}) {
         }
     });
 
-    // Danh sách nhóm bot đang tham gia
+    // Danh sách nhóm bot đang tham gia (có cache 5 phút + fetch song song theo batch)
+    let groupsCache = { data: null, expiresAt: 0 };
     app.get("/api/groups", async (req, res) => {
         try {
             if (!api) return res.json([]);
+            const nowMs = Date.now();
+            if (groupsCache.data && nowMs < groupsCache.expiresAt && req.query.refresh !== "1") {
+                return res.json(groupsCache.data);
+            }
+
             const allGroups = await api.getAllGroups();
             const gridVerMap = allGroups?.gridVerMap || {};
             const groupIds = Object.keys(gridVerMap).map(id => String(id).trim()).filter(Boolean);
 
-            const result = [];
-            for (const gid of groupIds) {
-                if (!groupNameCache[gid]) {
+            const missingIds = groupIds.filter(gid => !groupNameCache[gid]);
+            const BATCH_SIZE = 5;
+            for (let i = 0; i < missingIds.length; i += BATCH_SIZE) {
+                const batch = missingIds.slice(i, i + BATCH_SIZE);
+                await Promise.all(batch.map(async (gid) => {
                     try {
                         const gInfo = await api.getGroupInfo(gid);
                         const gridInfoMap = gInfo?.gridInfoMap || {};
                         const groupInfo = gridInfoMap[gid] || Object.values(gridInfoMap)[0];
                         groupNameCache[gid] = groupInfo?.name || "Nhóm " + gid;
-                    } catch (e) {
+                    } catch (_) {
                         groupNameCache[gid] = "Nhóm " + gid;
                     }
-                }
-                result.push({ groupId: gid, groupName: groupNameCache[gid] || gid });
+                }));
             }
+
+            const result = groupIds.map(gid => ({ groupId: gid, groupName: groupNameCache[gid] || gid }));
+            groupsCache = { data: result, expiresAt: nowMs + 5 * 60 * 1000 };
             res.json(result);
         } catch (e) {
             res.status(500).json({ error: e.message });
@@ -333,6 +344,7 @@ function startWebServer(port = 3005, api = null, groupNameCache = {}) {
                 },
                 { upsert: true, new: true }
             );
+            invalidateReminderCache();
             res.json({ success: true, message: "Lưu cấu hình nhắc nhở thành công" });
         } catch (e) {
             res.status(500).json({ error: e.message });
@@ -342,6 +354,7 @@ function startWebServer(port = 3005, api = null, groupNameCache = {}) {
     app.delete("/api/reminders/:groupId", async (req, res) => {
         try {
             await ReminderSetting.findOneAndDelete({ groupId: req.params.groupId });
+            invalidateReminderCache();
             res.json({ success: true, message: "Đã xóa lịch nhắc" });
         } catch (e) {
             res.status(500).json({ error: e.message });
@@ -428,28 +441,8 @@ function startWebServer(port = 3005, api = null, groupNameCache = {}) {
         }
     });
 
-    app.get("/api/test-upload", async (req, res) => {
-        try {
-            const fs = require('fs');
-
-            const path = require('path');
-            const { Zalo } = require('zca-js');
-            const { imageMetadataGetter } = require('../media/imageMetadataGetter');
-            const { loadCookie } = require('../auth/loadCookie');
-            const zalo = new Zalo({ imageMetadataGetter, checkUpdate: false });
-            
-            const cookies = loadCookie();
-            await zalo.loginCookie(cookies);
-            
-            const result = await zalo.api.uploadAttachment([path.resolve('wheel_1780281149587_478.gif')], '9424168019446271926', 1);
-            res.json(result);
-        } catch (e) {
-            res.status(500).json({ error: e.message, stack: e.stack });
-        }
-    });
-
-    server.listen(port, () => {
-        console.log(`[Web Server] Admin Dashboard chạy tại: http://localhost:${port}`);
+    server.listen(port, "0.0.0.0", () => {
+        console.log(`[Web Server] Admin Dashboard chạy tại: http://0.0.0.0:${port}`);
     });
 }
 

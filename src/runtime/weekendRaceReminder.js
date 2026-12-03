@@ -1,20 +1,28 @@
 const { VN_TIMEZONE } = require("../utils/vnTime");
 const { ReminderSetting } = require("../db/reminderSettingModel");
 
-const CHECK_INTERVAL_MS = 10 * 1000; // Check every 10 seconds
+const CHECK_INTERVAL_MS = 15 * 1000; // Check every 15 seconds
+const CONFIG_CACHE_TTL_MS = 60 * 1000; // Refresh reminder settings at most every 60s (invalidated immediately on web save)
+
+const vnClockFormatter = new Intl.DateTimeFormat("en-GB", {
+    timeZone: VN_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+});
+
+let cachedConfigs = [];
+let cacheExpiresAt = 0;
+
+function invalidateReminderCache() {
+    cacheExpiresAt = 0;
+}
 
 function parseVNClock(date = new Date()) {
-    const formatter = new Intl.DateTimeFormat("en-GB", {
-        timeZone: VN_TIMEZONE,
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-    });
-
-    const parts = formatter.formatToParts(date);
+    const parts = vnClockFormatter.formatToParts(date);
     const map = Object.create(null);
     for (const part of parts) {
         if (part.type !== "literal") {
@@ -73,18 +81,27 @@ async function sendReminderToGroup(api, groupId, content) {
 
 function createWeekendRaceReminder({ api, GroupSetting, targetGroupIds = [] }) {
     let timer = null;
+    let isTicking = false;
     const sentKeys = new Map(); // groupId -> lastMinuteKey
 
     async function tick() {
+        if (isTicking) return;
+        isTicking = true;
+        try {
         const vnClock = parseVNClock(new Date());
 
-        // Load all enabled reminder configs from DB
-        let configs = [];
-        try {
-            configs = await ReminderSetting.find({ enabled: true }).lean();
-        } catch (err) {
-            console.error("[reminder] Loi doc cau hinh tu DB:", err);
-            return;
+        // Load enabled reminder configs with 60s cache
+        let configs = cachedConfigs;
+        const nowMs = Date.now();
+        if (nowMs >= cacheExpiresAt) {
+            try {
+                configs = await ReminderSetting.find({ enabled: true }).lean();
+                cachedConfigs = configs;
+                cacheExpiresAt = nowMs + CONFIG_CACHE_TTL_MS;
+            } catch (err) {
+                console.error("[reminder] Loi doc cau hinh tu DB:", err);
+                return;
+            }
         }
 
         // If no DB configs, fall back to legacy hardcoded behavior
@@ -114,6 +131,7 @@ function createWeekendRaceReminder({ api, GroupSetting, targetGroupIds = [] }) {
                 // Auto-disable after sending
                 try {
                     await ReminderSetting.updateOne({ _id: cfg._id }, { $set: { enabled: false } });
+                    invalidateReminderCache();
                     console.log(`[reminder] Da tu dong tat nhac 1 lan cho nhom ${cfg.groupId}`);
                 } catch (e) {
                     console.error("[reminder] Loi tat nhac 1 lan:", e);
@@ -161,6 +179,9 @@ function createWeekendRaceReminder({ api, GroupSetting, targetGroupIds = [] }) {
             console.log(`[reminder] Gui nhac nho den nhom ${cfg.groupId} (${minuteKey})`);
             await sendReminderToGroup(api, cfg.groupId, content);
         }
+        } finally {
+            isTicking = false;
+        }
     }
 
     return {
@@ -195,4 +216,5 @@ function createWeekendRaceReminder({ api, GroupSetting, targetGroupIds = [] }) {
 
 module.exports = {
     createWeekendRaceReminder,
+    invalidateReminderCache,
 };

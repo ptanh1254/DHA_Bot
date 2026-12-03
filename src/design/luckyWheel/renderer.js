@@ -1,4 +1,5 @@
 const { createCanvas, loadImage } = require("@napi-rs/canvas");
+const fs = require("fs");
 const path = require("path");
 const { PassThrough } = require("stream");
 const ffmpeg = require("fluent-ffmpeg");
@@ -24,8 +25,12 @@ async function createLuckyWheelVideo(participants, winnerIndex) {
     const radius = 150; // 300x300 resolution
     const names = participants.map(p => p.displayName);
 
-    // Use a unique output path with .gif extension
-    const outputPath = path.join(process.cwd(), `wheel_${Date.now()}_${Math.floor(Math.random() * 1000)}.gif`);
+    // Write temporary wheel GIF inside tmp/ instead of polluting project root
+    const tmpDir = path.join(process.cwd(), "tmp");
+    if (!fs.existsSync(tmpDir)) {
+        fs.mkdirSync(tmpDir, { recursive: true });
+    }
+    const outputPath = path.join(tmpDir, `wheel_${Date.now()}_${Math.floor(Math.random() * 1000)}.gif`);
     
     const sliceAngle = (Math.PI * 2) / participants.length;
     const winnerSliceCenter = (winnerIndex * sliceAngle) + (sliceAngle / 2);

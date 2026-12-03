@@ -1,0 +1,75 @@
+services:
+  db:
+    image: mongo:7
+    container_name: dha-bot-db
+    restart: unless-stopped
+    env_file:
+      - .env.db
+    environment:
+      MONGO_INITDB_DATABASE: ZaloBotDB
+    volumes:
+      - dha_mongodata:/data/db
+    networks:
+      - dha_internal
+    # KHÔNG mở port MongoDB ra host — chỉ kết nối nội bộ trong mạng Docker dha_internal
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval \"db.adminCommand('ping').ok\" | grep -q 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1536M
+
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: dha-bot
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 3005
+    # Mở cổng 3005 trên mạng LAN nội bộ (http://192.168.1.146:3005), không qua Cloudflare Tunnel
+    ports:
+      - "3005:3005"
+    volumes:
+      # Mount .env read-only để dotenv đọc nguyên vẹn 100% ký tự đặc biệt trong ZALO_COOKIE_JSON
+      - ./.env:/app/.env:ro
+    networks:
+      - dha_internal
+    user: "1001:1001"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Thư mục tmp chạy trên RAM tmpfs -> render GIF/PNG cực nhanh, không mòn SSD, tự sạch khi restart
+    tmpfs:
+      - /app/tmp:rw,nosuid,size=256m
+      - /tmp:rw,noexec,nosuid,size=128m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3005/api/health | grep -q healthy"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1536M
+
+networks:
+  dha_internal:
+    driver: bridge
+
+volumes:
+  dha_mongodata:
